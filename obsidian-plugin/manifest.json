@@ -1,0 +1,9 @@
+{
+  "id": "ai-agent-postvak",
+  "name": "AI-agent postvak",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "Haalt de opnames van je AI-agent-app op uit het postvak op GitHub en zet ze in je dagnotitie en maandoverzicht.",
+  "author": "Bica",
+  "isDesktopOnly": false
+}

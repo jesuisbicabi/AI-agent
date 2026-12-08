@@ -143,6 +143,38 @@ function getDailyLink() {
   return '<span style="font-size:9px">[[' + yyyy + '-' + mm + '-' + dd + ']]</span>';
 }
 
+// Lokale datum als YYYY-MM-DD (niet UTC, anders valt een opname tussen 00:00 en 01:00 op gisteren)
+function getLocalDateStr(d) {
+  d = d || new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+// ─── POSTVAK ────────────────────────────────────────────────────────────────
+// De app past je notities niet meer zelf aan. Elke opname gaat als los briefje
+// naar de map _postvak op GitHub. De Obsidian-plugin "AI-agent postvak" haalt
+// die briefjes op, zet ze in je dagnotitie en maandoverzicht, en ruimt ze op.
+var POSTVAK = '_postvak';
+
+async function postToPostvak(item) {
+  var user = settings.githubUser;
+  var repo = settings.githubRepo;
+  var token = settings.githubToken;
+  var now = new Date();
+  var stamp = getLocalDateStr(now).replace(/-/g, '') + '-' + now.toTimeString().slice(0, 8).replace(/:/g, '') + '-' + Math.random().toString(36).slice(2, 6);
+  var name = stamp + '-' + item.kind + '.json';
+  item.v = 1;
+  item.created = now.toISOString();
+  var url = 'https://api.github.com/repos/' + user + '/' + repo + '/contents/' + POSTVAK + '/' + name;
+  var encoded = btoa(unescape(encodeURIComponent(JSON.stringify(item, null, 2))));
+  var r = await fetch(url, {
+    method: 'PUT',
+    headers: { Authorization: 'token ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: 'Postvak: ' + item.kind + ' ' + stamp, content: encoded })
+  });
+  if (!r.ok) { var err = await r.json(); throw new Error(err.message || 'GitHub fout'); }
+  return name;
+}
+
 function getTimeStr() {
   var now = new Date();
   return now.toTimeString().slice(0,5);
@@ -334,12 +366,6 @@ async function saveVitalityCheckin() {
     var todayHeading = getTodayHeading();
     var dailyLink = getDailyLink();
 
-    var user = settings.githubUser;
-    var repo = settings.githubRepo;
-    var token = settings.githubToken;
-    var encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
-    var url = 'https://api.github.com/repos/' + user + '/' + repo + '/contents/' + encodedPath;
-
     // Stap 1: laat Claude de check-in formatteren
     var prompt = 'Verwerk deze gesproken check-in naar één of meerdere korte markdown-regels voor een vitality logboek.\n\nFormaat: - HH:MM [emoji] [korte beschrijving]\n\nGebruik de onderstaande emoji automatisch als het bijbehorende trefwoord voorkomt in de gesproken tekst:\n💨 migraine weg / pillen gewerkt\n🌄 opgestaan / uit bed\n🛏️ naar bed / slapen gaan\n☕ espresso / koffie\n🧠 kramp in hoofd / hersens\n💅 nagelbijten / vingers kapotmaken\n😶 gemoedstoestand / hoe ik me voel / cijfer stemming (voeg score toe als genoemd, bijv. 😶 3/5)\n⚡ fysieke toestand / energie / cijfer energie (voeg score toe als genoemd)\n💤 wakker liggen / niet kunnen slapen\n🍴 gegeten\n🍽️ samen met Joa gegeten\n🥣 yoghurt\n🥓 chips / hartige snack\n👩‍🍳 koken / bakken\n🫃 honger / hongergevoel\n🤢 misselijk\n💻 thuis werken / laptop / pc\n🧹 schoonmaken / opruimen\n🦶 Feet-Up\n📳 telefoon in bed\n😵‍💫 duizelig\n🛋️ op de bank\n🧘 yoga\n👩‍🍼 Joa\n👵 mama / moeder / oma\n🚶‍♀️ wandelen\n🏠 naar huis / ben thuis / wil naar huis\n🚲 fietsen\n🗯️ berichtje ontvangen / WhatsApp\n🙏 dankbaar\n📸 fotograferen / studio\n🦵 fysio\n\nAls geen enkel trefwoord matcht, gebruik dan:\n💊 voor medicijnen of supplementen\n🤕 voor lichamelijke klachten\n📝 voor activiteit of bezigheid\n\nMeerdere onderwerpen = meerdere regels.\nHoud het beknopt maar informatief. Geen uitleg, alleen de regel(s).\n\nTijd: ' + timeStr + '\nGesproken tekst: "' + transcript + '"\n\nGeef ALLEEN de markdown-regel(s) terug, niets anders.';
 
@@ -358,37 +384,18 @@ async function saveVitalityCheckin() {
     if (!apiData.content || !apiData.content[0]) throw new Error('API fout: ' + JSON.stringify(apiData));
     var newLines = apiData.content[0].text.trim();
 
-    // Stap 2: haal nu VERS het bestand op (zodat handmatige wijzigingen niet worden overschreven)
-    var fileContent = '';
-    var sha = null;
-    var check = await fetch(url, { headers: { Authorization: 'token ' + token } });
-    if (check.ok) {
-      var fileData = await check.json();
-      sha = fileData.sha;
-      fileContent = decodeURIComponent(escape(atob(fileData.content.replace(/\n/g, ''))));
-    } else if (check.status === 404) {
-      // bestand bestaat nog niet op GitHub — start met lege inhoud, wordt aangemaakt
-      fileContent = '';
-      sha = null;
-    } else {
-      throw new Error('GitHub fout: ' + check.status);
-    }
-
-    // Stap 3: voeg check-in in op de juiste plek in het bestand
-    var updatedContent = insertCheckin(fileContent, todayHeading, dailyLink, newLines);
-
-    // Stap 4: schrijf terug naar GitHub
-    var encoded = btoa(unescape(encodeURIComponent(updatedContent)));
-    var body = { message: 'Vitality check-in: ' + timeStr, content: encoded, sha: sha };
-    var r = await fetch(url, {
-      method: 'PUT',
-      headers: { Authorization: 'token ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+    // Stap 2: zet de check-in als briefje in het postvak (Obsidian voegt hem in)
+    await postToPostvak({
+      kind: 'checkin',
+      monthPath: filePath,
+      todayHeading: todayHeading,
+      dailyLink: dailyLink,
+      newLines: newLines,
+      timeStr: timeStr
     });
-    if (!r.ok) { var err = await r.json(); throw new Error(err.message || 'GitHub schrijffout'); }
 
     showToast('Check-in opgeslagen! 💜');
-    box.textContent = 'Toegevoegd aan ' + todayHeading + ':\n\n' + newLines + '\n\n' + estimateCost(apiData.usage) + '\n' + recordCost(apiData.usage);
+    box.textContent = 'Toegevoegd aan ' + todayHeading + ':\n\n' + newLines + '\n\n📥 Verschijnt in Obsidian zodra die ergens openstaat.\n\n' + estimateCost(apiData.usage) + '\n' + recordCost(apiData.usage);
     transcript = '';
     document.getElementById('transcript').style.display = 'none';
     document.getElementById('action-area').style.display = 'none';
@@ -399,127 +406,7 @@ async function saveVitalityCheckin() {
   }
 }
 
-function insertCheckin(fileContent, todayHeading, dailyLink, newLines) {
-  var checkinHeader = '**📋 Check-ins**';
-
-  // Zoek de dag-sectie van vandaag
-  var dayIndex = fileContent.indexOf(todayHeading);
-
-  if (dayIndex === -1) {
-    // Dag bestaat nog niet — voeg BOVENAAN toe (na eventuele frontmatter of eerste regel)
-    var headingWithLink = todayHeading + ' ' + dailyLink;
-    var dayBlock = headingWithLink + '\n\n' + checkinHeader + '\n' + newLines + '\n\n';
-
-    // Zoek de eerste ## heading om vóór in te voegen
-    var firstHeading = fileContent.search(/^## /m);
-    if (firstHeading === -1) {
-      // Geen headings — plak bovenaan
-      return dayBlock + fileContent.trimStart();
-    } else {
-      return fileContent.slice(0, firstHeading) + dayBlock + fileContent.slice(firstHeading);
-    }
-  }
-
-  // Dag bestaat al — check of de dailyLink al aanwezig is, zo niet voeg toe
-  var dayLineEnd = fileContent.indexOf('\n', dayIndex);
-  var dayLine = fileContent.slice(dayIndex, dayLineEnd);
-  if (dayLine.indexOf('[[') === -1) {
-    // Link nog niet aanwezig — voeg toe aan de heading regel
-    fileContent = fileContent.slice(0, dayLineEnd) + ' ' + dailyLink + fileContent.slice(dayLineEnd);
-    // Herbereken dayIndex (niet veranderd) en dayLineEnd
-    dayLineEnd = fileContent.indexOf('\n', dayIndex);
-  }
-
-  // Zoek het einde van de dag-sectie (volgende ## heading of einde bestand)
-  var afterDay = fileContent.indexOf('\n## ', dayIndex + todayHeading.length);
-  var daySection = afterDay === -1 ? fileContent.slice(dayIndex) : fileContent.slice(dayIndex, afterDay);
-
-  var checkinIndex = daySection.indexOf(checkinHeader);
-
-  if (checkinIndex !== -1) {
-    // Check-ins blok bestaat al — voeg regel(s) toe na het blok
-    var afterCheckin = daySection.indexOf('\n###', checkinIndex);
-    var afterCheckin2 = daySection.indexOf('\n---', checkinIndex);
-    var insertAt;
-    if (afterCheckin !== -1 && (afterCheckin2 === -1 || afterCheckin < afterCheckin2)) {
-      insertAt = checkinIndex + afterCheckin;
-    } else if (afterCheckin2 !== -1) {
-      insertAt = checkinIndex + afterCheckin2;
-    } else {
-      insertAt = daySection.length;
-    }
-
-    var updatedDaySection = daySection.slice(0, insertAt) + '\n' + newLines + daySection.slice(insertAt);
-    if (afterDay === -1) {
-      return fileContent.slice(0, dayIndex) + updatedDaySection;
-    } else {
-      return fileContent.slice(0, dayIndex) + updatedDaySection + fileContent.slice(afterDay);
-    }
-
-  } else {
-    // Geen check-ins blok — voeg het toe aan het einde van de dag-sectie, voor de --- of volgende ##
-    var insertPos = daySection.search(/\n---\s*\n(?![\s\S]*\n---)/);
-    if (insertPos === -1) insertPos = daySection.length;
-
-    var checkinBlock = '\n\n' + checkinHeader + '\n' + newLines;
-    var updatedDaySection2 = daySection.slice(0, insertPos) + checkinBlock + daySection.slice(insertPos);
-
-    if (afterDay === -1) {
-      return fileContent.slice(0, dayIndex) + updatedDaySection2;
-    } else {
-      return fileContent.slice(0, dayIndex) + updatedDaySection2 + fileContent.slice(afterDay);
-    }
-  }
-}
-
-// Voeg een 📌 Speerpunten-blok toe aan de dag-sectie van het maandoverzicht.
-// Nieuwste dag bovenaan; speerpunten staan bovenaan de dag (vóór de check-ins).
-function insertSpeerpunten(fileContent, todayHeading, dailyLink, newLines) {
-  var header = '**📌 Speerpunten**';
-  var dayIndex = fileContent.indexOf(todayHeading);
-
-  if (dayIndex === -1) {
-    // Dag bestaat nog niet — voeg BOVENAAN toe (vóór de eerste ## heading)
-    var headingWithLink = todayHeading + ' ' + dailyLink;
-    var dayBlock = headingWithLink + '\n\n' + header + '\n' + newLines + '\n\n';
-    var firstHeading = fileContent.search(/^## /m);
-    if (firstHeading === -1) {
-      return dayBlock + fileContent.trimStart();
-    }
-    return fileContent.slice(0, firstHeading) + dayBlock + fileContent.slice(firstHeading);
-  }
-
-  // Dag bestaat al — zorg dat de dag-link op de heading-regel staat
-  var dayLineEnd = fileContent.indexOf('\n', dayIndex);
-  if (dayLineEnd === -1) dayLineEnd = fileContent.length;
-  var dayLine = fileContent.slice(dayIndex, dayLineEnd);
-  if (dayLine.indexOf('[[') === -1) {
-    fileContent = fileContent.slice(0, dayLineEnd) + ' ' + dailyLink + fileContent.slice(dayLineEnd);
-  }
-
-  // Bepaal de dag-sectie (tot de volgende ## heading of einde bestand)
-  var afterDay = fileContent.indexOf('\n## ', dayIndex + todayHeading.length);
-  var daySection = afterDay === -1 ? fileContent.slice(dayIndex) : fileContent.slice(dayIndex, afterDay);
-
-  var spIndex = daySection.indexOf(header);
-  var updatedDaySection;
-  if (spIndex !== -1) {
-    // Speerpunten-blok bestaat al — voeg regels toe ná de bestaande bullets
-    var afterSp = daySection.indexOf('\n\n', spIndex);
-    var insertAt = afterSp === -1 ? daySection.length : afterSp;
-    updatedDaySection = daySection.slice(0, insertAt) + '\n' + newLines + daySection.slice(insertAt);
-  } else {
-    // Geen speerpunten-blok — voeg toe direct na de heading-regel (bovenaan de dag)
-    var hdrEnd = daySection.indexOf('\n');
-    if (hdrEnd === -1) hdrEnd = daySection.length;
-    updatedDaySection = daySection.slice(0, hdrEnd) + '\n\n' + header + '\n' + newLines + daySection.slice(hdrEnd);
-  }
-
-  if (afterDay === -1) {
-    return fileContent.slice(0, dayIndex) + updatedDaySection;
-  }
-  return fileContent.slice(0, dayIndex) + updatedDaySection + fileContent.slice(afterDay);
-}
+// insertCheckin en insertSpeerpunten staan nu in de Obsidian-plugin "AI-agent postvak".
 
 // ─── BESTAANDE FUNCTIES ──────────────────────────────────────────────────────
 
@@ -529,7 +416,7 @@ async function saveNote() {
   showToast('Even geduld...');
   try {
     var now = new Date();
-    var dateStr = now.toISOString().slice(0,10);
+    var dateStr = getLocalDateStr(now);
     var dd = dateStr.slice(8,10);
     var mm = dateStr.slice(5,7);
     var yyyy = dateStr.slice(0,4);
@@ -583,65 +470,24 @@ async function saveNote() {
       .filter(function(l) { return l.length > 2; })
       .join('\n');
 
-    var user = settings.githubUser;
-    var repo = settings.githubRepo;
-    var token = settings.githubToken;
-    var encodedPath = filename.split('/').map(encodeURIComponent).join('/');
-    var url = 'https://api.github.com/repos/' + user + '/' + repo + '/contents/' + encodedPath;
-
-    var existingContent = null;
-    var sha = null;
-    var check = await fetch(url, { headers: { Authorization: 'token ' + token } });
-    if (check.ok) {
-      var fileData = await check.json();
-      sha = fileData.sha;
-      existingContent = decodeURIComponent(escape(atob(fileData.content.replace(/\n/g, ''))));
-    }
-
-    var finalContent;
-    if (existingContent === null) {
-      finalContent = vitalityLink + '\n\n' + noteContent;
-    } else {
-      var bodyContent = noteContent.replace(/^#\s+[^\n]+\n/, '').trimStart();
-      finalContent = existingContent.trimEnd() + '\n\n---\n\n\uD83D\uDD50 ' + timeStr + '\n\n' + bodyContent;
-    }
-
-    var encoded = btoa(unescape(encodeURIComponent(finalContent)));
-    var body = { message: 'AI-agent: ' + dateStr, content: encoded };
-    if (sha) body.sha = sha;
-    var r = await fetch(url, { method: 'PUT', headers: { Authorization: 'token ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    if (!r.ok) { var err = await r.json(); throw new Error(err.message || 'GitHub fout'); }
-
-    // Speerpunten toevoegen aan het maandoverzicht (zelfde hub-bestand als vitality)
-    var maandStatus = '';
-    if (speerLines) {
-      try {
-        var monthPath = getVitalityFilePath();
-        var monthHeading = getTodayHeading();
-        var monthLink = getDailyLink();
-        var mEncodedPath = monthPath.split('/').map(encodeURIComponent).join('/');
-        var mUrl = 'https://api.github.com/repos/' + user + '/' + repo + '/contents/' + mEncodedPath;
-        var mContent = '';
-        var mSha = null;
-        var mCheck = await fetch(mUrl, { headers: { Authorization: 'token ' + token } });
-        if (mCheck.ok) {
-          var mData = await mCheck.json();
-          mSha = mData.sha;
-          mContent = decodeURIComponent(escape(atob(mData.content.replace(/\n/g, ''))));
-        }
-        var mUpdated = insertSpeerpunten(mContent, monthHeading, monthLink, speerLines);
-        var mEncoded = btoa(unescape(encodeURIComponent(mUpdated)));
-        var mBody = { message: 'Speerpunten: ' + dateStr, content: mEncoded };
-        if (mSha) mBody.sha = mSha;
-        var mr = await fetch(mUrl, { method: 'PUT', headers: { Authorization: 'token ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(mBody) });
-        maandStatus = mr.ok ? '\n\n+ speerpunten in maandoverzicht' : '\n\n(maandoverzicht overgeslagen)';
-      } catch(me) { maandStatus = '\n\n(maandoverzicht overgeslagen: ' + me.message + ')'; }
-    }
+    // Zet de notitie + speerpunten als één briefje in het postvak (Obsidian voegt ze in)
+    await postToPostvak({
+      kind: 'note',
+      dailyPath: filename,
+      timeStr: timeStr,
+      vitalityLink: vitalityLink,
+      noteContent: noteContent,
+      monthPath: getVitalityFilePath(),
+      monthHeading: getTodayHeading(),
+      monthLink: getDailyLink(),
+      speerLines: speerLines
+    });
+    var maandStatus = speerLines ? '\n\n+ speerpunten in maandoverzicht' : '';
 
     showToast('Opgeslagen in dagnotitie!');
     var box = document.getElementById('response-box');
     box.style.display = 'block';
-    box.textContent = 'Opgeslagen als:\n' + filename + maandStatus + '\n\n' + estimateCost(data.usage) + '\n' + recordCost(data.usage);
+    box.textContent = 'Opgeslagen als:\n' + filename + maandStatus + '\n\n📥 Verschijnt in Obsidian zodra die ergens openstaat.\n\n' + estimateCost(data.usage) + '\n' + recordCost(data.usage);
     transcript = '';
     document.getElementById('transcript').style.display = 'none';
     document.getElementById('action-area').style.display = 'none';
